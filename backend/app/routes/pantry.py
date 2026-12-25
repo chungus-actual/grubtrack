@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
@@ -38,17 +38,41 @@ def pantry(con=Depends(get_con)):
     cats = Counter(i["cat"] or "other.other" for i in items)
     storage = Counter((i["storage"] or "other") for i in items)
     states = Counter(i["state"] for i in items)
-    # last price paid for each product that's in stock, for the shelf tag on its card
-    last = {}
-    for r in con.execute("SELECT p.productId, p.price, p.date, s.name AS store FROM purchases p"
+    # last price paid for each product that's in stock, for the shelf tag on its card; and every
+    # other name a product goes by (its receipt lines, its canonical name, its aliases), so the
+    # page's search finds "SOFT & JUICY MANDARINS" whatever the row itself is called
+    last, aka, times = {}, defaultdict(set), Counter()
+    for r in con.execute("SELECT p.productId, p.price, p.date, p.raw, p.name, s.name AS store FROM purchases p"
                          " LEFT JOIN stores s ON s.id = p.storeId WHERE p.productId IS NOT NULL"
                          " ORDER BY p.date, p.line").fetchall():
-        last[r["productId"]] = dict(r)
+        last[r["productId"]] = {"price": r["price"], "date": r["date"], "store": r["store"]}
+        times[r["productId"]] += 1
+        aka[r["productId"]].update(v for v in (r["raw"], r["name"]) if v)
+    for r in con.execute("SELECT key, productId FROM product_aliases").fetchall():
+        aka[r["productId"]].add(r["key"])
+    prods = {r["id"]: r for r in con.execute("SELECT id, name, brand, dept, cat FROM products").fetchall()}
+    for p in prods.values():
+        aka[p["id"]].add(p["name"])
     for i in items:
         lp = last.get(i["productId"])
-        i["lastPaid"] = {"price": lp["price"], "date": lp["date"], "store": lp["store"]} if lp else None
+        i["lastPaid"] = lp
+        i["aka"] = " ".join(sorted(aka.get(i["productId"], ())))[:600] or None
+    # bought before and not in the house: a search for "mandarin" should still find the dried
+    # mandarins two receipts listed but no pantry row ever held
+    in_stock = {i["productId"] for i in items if i["productId"]}
+    stock_names = {(i["name"] or "").strip().lower() for i in items}
+    bought = []
+    for pid, lp in last.items():
+        p = prods.get(pid)
+        if not p or pid in in_stock or (p["name"] or "").strip().lower() in stock_names:
+            continue
+        bought.append({"productId": pid, "name": p["name"], "brand": p["brand"], "dept": p["dept"], "cat": p["cat"],
+                       "catLabel": intel.cat_label(p["cat"]), "last": lp, "times": times[pid],
+                       "aka": " ".join(sorted(aka.get(pid, ())))[:600] or None})
+    bought.sort(key=lambda b: b["last"]["date"] or "", reverse=True)
     return {
         "items": items,
+        "bought": bought,
         "facets": {"depts": dict(depts), "cats": dict(cats), "storage": dict(storage), "states": dict(states)},
         "overview": intel.overview(con),
         "taxonomy": intel.taxonomy(),

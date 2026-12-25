@@ -38,10 +38,10 @@ town called Maple Falls and six months of weekly trips.</sub>
 |---|---|
 | **Receipts, read or typed** | A photo goes to your vision model and comes back as a draft beside the photo, every line editable; or type the receipt in. Either way the lines are checked against the printed total as you go |
 | **Every price kept** | Each receipt line lands in a purchase ledger, so a restock never overwrites what something cost last time |
-| **A pantry with dates** | Everything in the house by storage and department, what to use first, what's past its date. Nothing leaves until you mark it eaten or tossed |
+| **A pantry with dates** | Everything in the house by storage and department, what to use first, what's past its date. Search finds an item by any name it goes by, typos included, and what you've bought before. Nothing leaves until you mark it eaten or tossed |
 | **A price book** | A history chart per product and store, unit prices (a 32 oz tub against a 5.3 oz cup), where each thing is cheaper, real shelf-price changes, your own inflation rate, buying rhythms |
 | **Spend** | Money out by month, department and store; every trip as a receipt you can check line by line; what got thrown away and what it cost |
-| **One shopping list** | Priced at what you paid last, the cheaper store per line, restock ideas from your buying rhythm. The web app, the CLI and your agent all write to the same list |
+| **One shopping list** | Priced at what you paid last, the cheaper store per line, restock ideas from your buying rhythm. What you buy crosses itself off. The web app, the CLI and your agent all write to the same list |
 | **Cook from what's here** | Your recipes and an imported library, ranked by how much of each is already in the house; meal ideas that lead with what expires first |
 | **Categories on their own** | Every product gets one of 12 departments and 90 categories from its name and the receipt section it sat under. Set one by hand and it sticks |
 | **A skill for your agent** | An OpenClaw and Hermes skill that logs groceries and receipts from a chat and answers "where are eggs cheaper" from the same database |

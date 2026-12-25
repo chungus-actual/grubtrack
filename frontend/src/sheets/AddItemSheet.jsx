@@ -7,12 +7,23 @@ import { ErrorBox } from '../components/bits'
 import { useToast } from '../components/Toasts'
 
 const STORAGES = ['fridge', 'freezer', 'pantry', 'cupboard', 'counter']
+// where a department usually lives, for an add that starts from something bought before
+const HOME = { frozen: 'freezer', produce: 'fridge', dairy: 'fridge', meat: 'fridge', deli: 'fridge' }
 
-export default function AddItemSheet({ onClose }) {
+// `id`: a product from the Pantry's "Bought before" list (?open=add:<productId>)
+function fromProduct(qc, id) {
+  const b = id && (qc.getQueryData(['pantry'])?.bought || []).find((x) => x.productId === id)
+  if (!b) return {}
+  return { name: b.name || '', brand: b.brand || '', storage: HOME[b.dept] || 'pantry',
+    price: b.last?.price != null ? String(b.last.price) : '' }
+}
+
+export default function AddItemSheet({ id, onClose }) {
   const qc = useQueryClient()
   const toast = useToast()
   const { open } = useSheet()
-  const [f, setF] = useState({ name: '', storage: 'fridge', expirationDate: '', quantity: '', unit: '', size: '', brand: '', price: '' })
+  const [f, setF] = useState(() => ({ name: '', storage: 'fridge', expirationDate: '', quantity: '', unit: '', size: '', brand: '', price: '',
+    ...fromProduct(qc, id) }))
   const [err, setErr] = useState(null)
   const [busy, setBusy] = useState(false)
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value })

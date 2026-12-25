@@ -15,7 +15,7 @@ import sqlite3
 import uuid
 
 from . import schema
-from .taxonomy import CATEGORIES, classify, dept_of
+from .taxonomy import CATEGORIES, classify, dept_of, family
 from .text import fold, jaccard, norm, slug, strip_parens, tokens
 from .units import line_amount, measure_of, parse_size
 
@@ -45,12 +45,33 @@ _STREET = re.compile(
     r"Pkwy|Parkway|Hwy|Highway|Way|Ln|Lane|Ct|Court|Pl|Place|Cir|Circle|Trl|Trail)\b\.?", re.I)
 _NUMBER = re.compile(r"(?:#|store\s*#?\s*|no\.?\s*)(\d{1,6})", re.I)
 _POSTAL = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
+# an order number names one delivery, not a store: "Amazon.com WF grocery delivery, order #114-1234567-7654321"
+_ORDER = re.compile(r"[,;]?\s*\b(?:order|ord|confirmation|conf|invoice)\b\.?\s*(?:no\.?|number|id)?\s*[:#]?\s*"
+                    r"[A-Z0-9][A-Z0-9-]*\d[A-Z0-9-]*", re.I)
+# delivery services whose orders are all one store
+_DELIVERY_CHAINS = [
+    (re.compile(r"\bamazon\b.*\b(?:wf|whole\s*foods)\b|\b(?:wf|whole\s*foods)\b.*\b(?:amazon|delivery)\b", re.I), "Whole Foods"),
+    (re.compile(r"\bamazon\s*fresh\b", re.I), "Amazon Fresh"),
+]
+_DELIVERY_WORD = re.compile(r"\b(?:delivery|delivered|online\s+order)\b", re.I)
 
 
 def parse_store(text: str | None) -> dict:
     """'Albertsons Store #12, 2200 W Oak Ave, Springfield, IL 62704' ->
-    {chain, storeNumber, address, city, region, postal, branch}. Best-effort, never raises."""
-    raw = (text or "").strip()
+    {chain, storeNumber, address, city, region, postal, branch}. Best-effort, never raises.
+    A delivery is one store per chain whatever the order: branch "Delivery", no store number."""
+    raw = _ORDER.sub("", (text or "")).strip(" ,;-")
+    for rx, name in _DELIVERY_CHAINS:
+        if rx.search(raw):
+            return {"chain": name, "storeNumber": None, "address": None, "city": None, "region": None,
+                    "postal": None, "branch": "Delivery"}
+    out = _parse_store(raw)
+    if not out["address"] and _DELIVERY_WORD.search(raw):
+        out.update(branch="Delivery", storeNumber=None)
+    return out
+
+
+def _parse_store(raw: str) -> dict:
     n = norm(raw)
     chain = None
     for key, name in _CHAIN_KEYS:
@@ -132,7 +153,7 @@ def resolve_store(con: sqlite3.Connection, text: str | None, create: bool = True
     if not hit:
         if not create:
             return None
-        sid = slug(" ".join(x for x in (p["chain"], (p["address"] or "").split(",")[0] or p["branch"] or p["storeNumber"]) if x))[:60]
+        sid = _store_id(p)
         base, k = sid or "store", 2
         while con.execute("SELECT 1 FROM stores WHERE id = ?", (sid,)).fetchone():
             sid, k = f"{base}-{k}", k + 1
@@ -152,6 +173,41 @@ def resolve_store(con: sqlite3.Connection, text: str | None, create: bool = True
             con.execute(f"UPDATE stores SET {sets}, updatedAt = ? WHERE id = ?", (*patch.values(), now_iso(), hit))
     con.execute("INSERT OR IGNORE INTO store_aliases (alias, storeId) VALUES (?, ?)", (alias, hit))
     return hit
+
+
+def _store_id(p: dict) -> str:
+    return slug(" ".join(x for x in (p["chain"], (p["address"] or "").split(",")[0] or p["branch"] or p["storeNumber"]) if x))[:60]
+
+
+def merge_stores(con: sqlite3.Connection, keep: str, drop: str) -> None:
+    """Two store rows are one store: repoint receipts, purchases and aliases at `keep`."""
+    if keep == drop:
+        return
+    for table in ("receipts", "purchases", "store_aliases"):
+        con.execute(f"UPDATE {table} SET storeId = ? WHERE storeId = ?", (keep, drop))
+    con.execute("DELETE FROM stores WHERE id = ?", (drop,))
+
+
+def heal_order_stores(con: sqlite3.Connection) -> int:
+    """Stores made before order numbers were dropped ("Amazon.com WF grocery delivery, order
+    #114-...") are re-read from their name: renamed in place, or merged into the store they are.
+    Keeps createdAt, so a store keeps its chart colour."""
+    healed = 0
+    for s in con.execute("SELECT * FROM stores").fetchall():
+        if not (_ORDER.search(s["name"] or "") or _ORDER.search(s["branch"] or "")):
+            continue
+        p = parse_store(s["name"])
+        sid = _store_id(p) or s["id"]
+        name = _store_display(p)
+        other = con.execute("SELECT id FROM stores WHERE id = ? AND id != ?", (sid, s["id"])).fetchone()
+        if other:
+            merge_stores(con, other[0], s["id"])
+        else:
+            con.execute("UPDATE stores SET id = ?, chain = ?, name = ?, branch = ?, storeNumber = ?, updatedAt = ?"
+                        " WHERE id = ?", (sid, p["chain"], name, p["branch"], p["storeNumber"], now_iso(), s["id"]))
+            merge_stores(con, sid, s["id"])   # repoints; the old row is already gone
+        healed += 1
+    return healed
 
 
 # ---------------------------------------------------------------------------- products
@@ -434,12 +490,14 @@ def import_receipt(con: sqlite3.Connection, data: dict, replace: bool = False, a
         loose = [c for c in link_candidates(con, date) if c["id"] not in taken and c.get("price") is None
                  and not c.get("deletedAt")]
     sweep_error = None
+    list_done = []
     try:
-        sweep(con)
+        list_done = sweep(con).get("listDone") or []
     except Exception as e:  # the receipt is committed; resolution can catch up later
         sweep_error = str(e)
     return {
         "receiptId": rid, "storeId": store_id, "date": date, "reconciliation": rec, "partial": partial,
+        "listDone": list_done,
         "lines": len(lines), "linked": sum(len(v) for v in taken.values()), "autoLinked": auto,
         "corrected": corrected,
         "unlinkedLines": [{"line": i + 1, "raw": l.get("raw"), "name": l.get("name"), "price": _num(l.get("price"))}
@@ -574,10 +632,43 @@ def link_line(con: sqlite3.Connection, purchase_id: str, item_id: str | None) ->
 
 def _supersede(con: sqlite3.Connection, item_id: str, rid: str, date: str) -> None:
     """A receipt line now prices this row: the price logged for the same purchase (on the same
-    receipt, or a guess at it, see _GUESS) is superseded. Marked, not deleted, so unlinking can
-    bring it back."""
+    receipt, a guess at it, see _GUESS, or the same price on the receipt's day, see _ECHO) is
+    superseded. Marked, not deleted, so unlinking can bring it back."""
     con.execute(f"UPDATE purchases SET supersededBy = ? WHERE itemId = ? AND source = 'item' AND supersededBy IS NULL"
-                f" AND (receiptId = ? OR ({_GUESS}))", (rid, item_id, rid, date, date, _recorded(con, rid)))
+                f" AND (receiptId = ? OR ({_GUESS}) OR ({_ECHO}))", (rid, item_id, rid, date, date, _recorded(con, rid), rid))
+
+
+# A receipt-less price on the receipt's own day that is exactly what the receipt charged for that row
+# is the receipt's purchase even when logged after it: the haul unpacked into new pantry rows with
+# the receipt's prices (2026-10-31: ten rows counted twice). A restock is never the same row,
+# same day, same cent.
+_ECHO = ("source = 'item' AND receiptId IS NULL AND EXISTS (SELECT 1 FROM purchases l WHERE l.receiptId = ?"
+         " AND l.source = 'receipt' AND l.itemId = purchases.itemId AND l.date = purchases.date"
+         " AND abs(l.price - purchases.price) < 0.005)")
+
+
+def heal_corrections(con: sqlite3.Connection) -> int:
+    """A pantry row deleted within ten minutes of being added was a correction (a duplicate, a
+    typo), not a purchase: the waste report and receipt linking already read it that way, so its
+    captured price stops counting as spend too. Marked `correction`, not deleted."""
+    n = 0
+    for r in con.execute("SELECT p.id, i.createdAt, i.deletedAt FROM purchases p JOIN items i ON i.id = p.itemId"
+                         " WHERE p.source = 'item' AND p.supersededBy IS NULL AND i.deletedAt IS NOT NULL").fetchall():
+        if _minutes(r["createdAt"], r["deletedAt"]) < 10:
+            con.execute("UPDATE purchases SET supersededBy = 'correction' WHERE id = ?", (r["id"],))
+            n += 1
+    return n
+
+
+def heal_echoes(con: sqlite3.Connection) -> int:
+    """Supersede receipt-less prices that echo a linked receipt line (see _ECHO) recorded before the rule."""
+    rows = con.execute(
+        "SELECT p.id, l.receiptId FROM purchases p JOIN purchases l ON l.itemId = p.itemId AND l.source = 'receipt'"
+        " AND l.receiptId IS NOT NULL AND l.date = p.date AND abs(l.price - p.price) < 0.005"
+        " WHERE p.source = 'item' AND p.receiptId IS NULL AND p.supersededBy IS NULL AND p.itemId IS NOT NULL").fetchall()
+    for r in rows:
+        con.execute("UPDATE purchases SET supersededBy = ? WHERE id = ? AND supersededBy IS NULL", (r[1], r[0]))
+    return len(rows)
 
 
 def _reprice_item(con: sqlite3.Connection, item_id: str) -> None:
@@ -654,6 +745,8 @@ def sweep(con: sqlite3.Connection) -> dict:
     products learn taxonomy and size, and only then are amounts and unit prices computed."""
     stats = {"stores": 0, "items": 0, "purchases": 0, "products": 0, "merged": 0, "skipped": 0}
     with con:
+        stats["stores"] += heal_order_stores(con)
+        stats["purchases"] += heal_echoes(con) + heal_corrections(con)
         for r in con.execute("SELECT id, store FROM receipts WHERE store IS NOT NULL AND"
                              " (storeId IS NULL OR storeId NOT IN (SELECT id FROM stores))").fetchall():
             con.execute("UPDATE receipts SET storeId = ? WHERE id = ?", (resolve_store(con, r["store"]), r["id"]))
@@ -801,7 +894,77 @@ def sweep(con: sqlite3.Connection) -> dict:
                 con.execute("UPDATE purchases SET amount = ?, dim = ?, unitPrice = ? WHERE id = ?",
                             (amount, dim, up, p["id"]))
                 stats["purchases"] += 1
+
+        # 6. what was bought comes off the shopping list
+        stats["listDone"] = close_bought(con)
     return stats
+
+
+_LIST_FILLER = _PACKAGING | {"some", "more", "few", "couple", "fresh", "another", "extra"}
+
+
+def list_words(name: str | None) -> set[str]:
+    return set(tokens(name)) - _LIST_FILLER
+
+
+def _clash(a: tuple, b: tuple) -> bool:
+    """Two (generic, is_meal) kinds that rule each other out. A ready meal is never its main
+    ingredient ("Chicken" is not bought by a chicken fajitas meal); a meal's generic is its dish
+    name, so a shorter line for the same dish ("Fajitas meal") still fits a longer one."""
+    (ga, ma), (gb, mb) = a, b
+    if ma != mb:
+        return bool(gb if ma else ga)   # only when the other side is a known ingredient
+    if not ga or not gb or ga == gb:
+        return False
+    if ma:
+        wa, wb = set(ga.split()), set(gb.split())
+        return not (wa <= wb or wb <= wa)
+    return True
+
+
+def _kind(c: dict) -> tuple:
+    return c["generic"], family(c["cat"]) == "meals"
+
+
+def close_bought(con: sqlite3.Connection) -> list[str]:
+    """Open shopping rows that something recorded after them answers: a receipt line or a new
+    pantry row, dated on or after the day it was listed, whose words hold every word of the list
+    line, and of the same kind when both have one ("Onions" is not bought by green onions,
+    "Spanish rice" not by Nishiki rice). Names crossed off, for the caller to say."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shopping'").fetchone():
+        return []
+    open_rows = con.execute("SELECT id, name, createdAt FROM shopping WHERE doneAt IS NULL").fetchall()
+    if not open_rows:
+        return []
+    since = min(r["createdAt"] for r in open_rows)
+    bought = []   # (createdAt, date, words, kind)
+    for p in con.execute("SELECT p.name, p.brand, p.raw, p.date, p.createdAt, pr.name AS pname, pr.generic AS pgen,"
+                         " pr.cat AS pcat"
+                         " FROM purchases p LEFT JOIN products pr ON pr.id = p.productId"
+                         " WHERE p.createdAt > ? AND p.supersededBy IS NULL", (since,)).fetchall():
+        words = set(tokens(p["name"])) | set(tokens(p["brand"])) | set(tokens(p["pname"]))
+        c = classify(p["name"], p["brand"])
+        kind = (p["pgen"], family(p["pcat"]) == "meals") if p["pcat"] else _kind(c)
+        bought.append((p["createdAt"], p["date"], words, kind if kind[0] else (c["generic"], kind[1])))
+    for it in con.execute("SELECT name, brand, createdAt, deletedAt FROM items WHERE createdAt > ?", (since,)).fetchall():
+        if it["deletedAt"] and _minutes(it["createdAt"], it["deletedAt"]) < 10:
+            continue   # a correction, not a purchase
+        bought.append((it["createdAt"], it["createdAt"][:10], set(tokens(it["name"])) | set(tokens(it["brand"])),
+                       _kind(classify(it["name"], it["brand"]))))
+    closed = []
+    for r in open_rows:
+        want = list_words(r["name"])
+        if not want:
+            continue
+        kind = _kind(classify(r["name"]))
+        day = r["createdAt"][:10]
+        for created, date, words, bkind in bought:
+            if created > r["createdAt"] and (date or "") >= day and want <= words and not _clash(kind, bkind):
+                ts = now_iso()
+                con.execute("UPDATE shopping SET doneAt = ?, updatedAt = ? WHERE id = ?", (ts, ts, r["id"]))
+                closed.append(r["name"])
+                break
+    return closed
 
 
 def set_product_category(con: sqlite3.Connection, product_id: str, cat: str) -> None:

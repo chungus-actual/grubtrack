@@ -2,7 +2,8 @@ import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Search } from 'lucide-react'
 import { get, post, patch, put } from '../lib/api'
-import { cap, plural, qtyText } from '../lib/format'
+import { cap, plural, qtyText, shortDate } from '../lib/format'
+import { matcher } from '../lib/search'
 import { useSheet } from '../components/Sheet'
 import { useToast } from '../components/Toasts'
 import { DateStamp, Empty, ErrorBox, Loading, Money } from '../components/bits'
@@ -108,15 +109,24 @@ export default function Pantry() {
   const useFirst = items.filter((i) => ['today', 'soon'].includes(i.state)).sort(byFreshness)
 
   const filtered = useMemo(() => {
-    const qn = q.trim().toLowerCase()
+    const m = matcher(q)
     return items.filter((i) => {
-      if (view === 'past' ? i.state !== 'expired' : i.state === 'expired') return false
+      // a search looks in date and past date alike: the date stamp still says which
+      if (!m && (view === 'past' ? i.state !== 'expired' : i.state === 'expired')) return false
       if (storage !== 'all' && (i.storage || 'other') !== storage) return false
       if (dept !== 'all' && i.dept !== dept) return false
-      if (qn && !`${i.name} ${i.brand || ''} ${i.catLabel} ${i.notes || ''} ${i.location || ''}`.toLowerCase().includes(qn)) return false
+      if (m && !m(`${i.name} ${i.brand || ''} ${i.catLabel || ''} ${deptLabel[i.dept] || ''} ${i.notes || ''} ${i.location || ''} ${i.storage || ''} ${i.aka || ''}`)) return false
       return true
     })
-  }, [items, q, storage, dept, view])
+  }, [items, q, storage, dept, view, data])
+
+  // things bought before that aren't in the house, for a search that finds nothing on the shelves
+  const boughtHits = useMemo(() => {
+    const m = matcher(q)
+    if (!m || storage !== 'all') return []
+    return (data?.bought || []).filter((b) => (dept === 'all' || b.dept === dept)
+      && m(`${b.name} ${b.brand || ''} ${b.catLabel || ''} ${deptLabel[b.dept] || ''} ${b.aka || ''}`)).slice(0, 8)
+  }, [data, q, storage, dept])
 
   const groups = useMemo(() => {
     const g = {}
@@ -219,9 +229,9 @@ export default function Pantry() {
         </div>
       </section>
 
-      {groups.length === 0 ? (
-        <Empty title={view === 'past' ? 'Nothing past its date' : 'Nothing matches'}>
-          {view === 'past' ? 'Every dated item is still good.' : 'Try another storage spot or clear the search.'}
+      {groups.length === 0 && boughtHits.length === 0 ? (
+        <Empty title={view === 'past' && !q.trim() ? 'Nothing past its date' : 'Nothing matches'}>
+          {view === 'past' && !q.trim() ? 'Every dated item is still good.' : 'Try another storage spot or clear the search.'}
         </Empty>
       ) : groups.map((g) => (
         <section key={g.dept} aria-label={deptLabel[g.dept]}>
@@ -231,7 +241,7 @@ export default function Pantry() {
               <span className="hstack" style={{ gap: 6 }}>
                 <span>{g.n}</span>
                 {['eaten', 'tossed'].map((fate) => (
-                  <button key={fate} className="btn btn--sm btn--ghost" onClick={() => actions.consumeAll(g.cats.flatMap((c) => c.items), fate, `past-date ${(deptLabel[g.dept] || 'other').toLowerCase()}`)}>
+                  <button key={fate} className="btn btn--sm btn--ghost" onClick={() => actions.consumeAll(g.cats.flatMap((c) => c.items).filter((i) => i.state === 'expired'), fate, `past-date ${(deptLabel[g.dept] || 'other').toLowerCase()}`)}>
                     All {fate}
                   </button>
                 ))}
@@ -243,13 +253,42 @@ export default function Pantry() {
               <div key={c.cat}>
                 <div className="subgroup">{c.label}</div>
                 {c.items.map((i) => (
-                  <ItemRow key={i.id} item={i} triage={view === 'past'} actions={actions} onOpen={() => open('item', i.id)} />
+                  <ItemRow key={i.id} item={i} triage={view === 'past' && i.state === 'expired'} actions={actions} onOpen={() => open('item', i.id)} />
                 ))}
               </div>
             ))}
           </div>
         </section>
       ))}
+
+      {boughtHits.length > 0 && (
+        <section aria-label="Bought before">
+          <div className="group-head">
+            <h3>Bought before</h3>
+            <span>{boughtHits.length}</span>
+          </div>
+          <div className="list list--panel">
+            {boughtHits.map((b) => (
+              <div key={b.productId} className="row-wrap">
+                <button type="button" className="row" onClick={() => open('product', b.productId)}>
+                  <span style={{ minWidth: 0 }}>
+                    <span className="row__title">{b.name}</span>
+                    <span className="row__meta" style={{ display: 'block' }}>
+                      {[b.last?.store, b.last?.date && shortDate(b.last.date), b.times > 1 ? `${b.times} times` : null].filter(Boolean).join(', ')}
+                    </span>
+                  </span>
+                  <span className="row__aside">
+                    {b.last?.price != null && <Money value={b.last.price} size="xs" title={`Last paid at ${b.last.store || 'unknown store'}`} />}
+                  </span>
+                </button>
+                <div className="btn-row" style={{ padding: '0 14px 12px' }}>
+                  <button className="btn btn--sm" onClick={() => open('add', b.productId)}><Plus aria-hidden="true" />Add to the pantry</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {estimates && (
         <div className="page-foot">

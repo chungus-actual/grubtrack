@@ -219,6 +219,108 @@ def test_shouting_headers_find_the_same_store(con):
     assert tuple(row) == ("Northgate Grocery", "Northgate Grocery Pine")
 
 
+def test_an_order_number_is_not_a_store():
+    p = ledger.parse_store("Amazon.com WF grocery delivery, order #114-1234567-7654321")
+    assert (p["chain"], p["branch"], p["storeNumber"]) == ("Whole Foods", "Delivery", None)
+    assert ledger._store_display(p) == "Whole Foods Delivery"
+    p = ledger.parse_store("Albertsons delivery, Order No. 88812345")
+    assert (p["chain"], p["branch"], p["storeNumber"]) == ("Albertsons", "Delivery", None)
+    # a real store number survives
+    assert ledger.parse_store("Albertsons Store #12, 2200 W Oak Ave, Springfield, IL 62704")["storeNumber"] == "12"
+
+
+def test_every_delivery_order_is_one_store(con):
+    a = ledger.resolve_store(con, "Amazon.com WF grocery delivery, order #114-1234567-7654321")
+    b = ledger.resolve_store(con, "Amazon.com - Whole Foods Market delivery, order #113-7654321-1234567")
+    assert a == b == "whole-foods-delivery"
+
+
+def test_sweep_heals_a_store_named_after_an_order(con):
+    out = ledger.import_receipt(con, {"date": "2026-11-23", "store": "Amazon.com WF grocery delivery",
+                                      "lines": TJ_LINES})
+    old = "amazon-com-wf-grocery-delivery-order-114-1234567-7654321"
+    with con:   # the row as an older build made it
+        con.execute("UPDATE stores SET id = ?, chain = 'Amazon.com', name = ?, branch = ?, storeNumber = '114'"
+                    " WHERE id = ?", (old, "Amazon.com WF grocery delivery, order #114-1234567-7654321",
+                                      "WF grocery delivery, order #114-1234567-7654321", out["storeId"]))
+        for t in ("receipts", "purchases", "store_aliases"):
+            con.execute(f"UPDATE {t} SET storeId = ? WHERE storeId = ?", (old, out["storeId"]))
+    ledger.sweep(con)
+    rows = con.execute("SELECT id, chain, name, storeNumber FROM stores").fetchall()
+    assert [tuple(r) for r in rows] == [("whole-foods-delivery", "Whole Foods", "Whole Foods Delivery", None)]
+    for t in ("receipts", "purchases", "store_aliases"):
+        assert {r[0] for r in con.execute(f"SELECT storeId FROM {t}")} == {"whole-foods-delivery"}
+    assert ledger.resolve_store(con, "Amazon.com WF grocery delivery, order #112-0000000-0000001") == "whole-foods-delivery"
+
+
+def _listed(con, name, when):
+    con.execute("INSERT INTO shopping (id, createdAt, updatedAt, name) VALUES (?, ?, ?, ?)", (name, when, when, name))
+    con.commit()
+
+
+def _open(con):
+    return sorted(r[0] for r in con.execute("SELECT name FROM shopping WHERE doneAt IS NULL"))
+
+
+def test_a_receipt_crosses_off_what_it_bought(con):
+    for n in ("some light brown sugar", "Onions", "Spanish rice", "Limes", "Hummus"):
+        _listed(con, n, "2026-11-01T09:00:00-07:00")
+    out = ledger.import_receipt(con, {"date": "2026-11-02", "store": TJ, "lines": [
+        {"raw": "C&H LT BRN SUGAR", "name": "C&H light brown sugar", "price": 3.49},
+        {"raw": "GREEN ONIONS", "name": "Green onions", "price": 0.99},      # not onions
+        {"raw": "NISHIKI RICE 5LB", "name": "Nishiki premium rice 5 lb", "price": 8.39},   # not Spanish rice
+        {"raw": "ORG LIMES", "name": "Organic limes", "price": 1.29}]})
+    assert sorted(out["listDone"]) == ["Limes", "some light brown sugar"]
+    assert _open(con) == ["Hummus", "Onions", "Spanish rice"]
+
+
+def test_a_trip_before_it_was_listed_leaves_it_on(con):
+    _listed(con, "Limes", "2026-11-05T09:00:00-07:00")
+    ledger.import_receipt(con, {"date": "2026-11-02", "store": TJ, "lines": [   # logged late, bought before
+        {"raw": "ORG LIMES", "name": "Organic limes", "price": 1.29}]})
+    assert _open(con) == ["Limes"]
+
+
+def test_a_ready_meal_is_not_its_main_ingredient(con):
+    for n in ("Chicken", "Fajitas meal", "Kung pao chicken"):
+        _listed(con, n, "2026-11-01T09:00:00-07:00")
+    out = ledger.import_receipt(con, {"date": "2026-11-02", "store": TJ, "lines": [
+        {"raw": "CHKN FAJITAS MEAL", "name": "Chicken fajitas meal", "price": 13.10}]})
+    assert out["listDone"] == ["Fajitas meal"]
+    assert _open(con) == ["Chicken", "Kung pao chicken"]
+
+
+def test_a_pantry_add_crosses_it_off_too(cli, con):
+    _listed(con, "Hummus", "2026-11-01T09:00:00-07:00")
+    cli("add", "--name", "Sabra classic hummus", "--storage", "fridge")
+    assert _open(con) == []
+
+
+def test_a_haul_logged_after_its_receipt_is_not_counted_twice(cli, con):
+    out = ledger.import_receipt(con, {"date": "2026-10-31", "store": TJ, "total": 10.49, "lines": [
+        {"raw": "MONIN VANILLA", "name": "Monin vanilla syrup", "price": 10.49}]})
+    # unpacked three minutes later into a new pantry row carrying the receipt's price
+    iid = cli("add", "--json", json.dumps({"name": "Monin vanilla syrup", "storage": "pantry", "price": 10.49,
+                                           "purchaseDate": "2026-10-31"})).stdout.strip()
+    line = con.execute("SELECT id FROM purchases WHERE receiptId = ?", (out["receiptId"],)).fetchone()[0]
+    ledger.link_line(con, line, iid)
+    live = con.execute("SELECT source, price FROM purchases WHERE supersededBy IS NULL").fetchall()
+    assert [tuple(r) for r in live] == [("receipt", 10.49)]
+    # unlinking brings the pantry price back
+    ledger.link_line(con, line, None)
+    assert con.execute("SELECT COUNT(*) FROM purchases WHERE supersededBy IS NULL").fetchone()[0] == 2
+
+
+def test_a_restock_at_another_price_stays_its_own_purchase(cli, con):
+    out = ledger.import_receipt(con, {"date": "2026-10-31", "store": TJ, "lines": [
+        {"raw": "MONIN VANILLA", "name": "Monin vanilla syrup", "price": 10.49}]})
+    iid = cli("add", "--json", json.dumps({"name": "Monin vanilla syrup", "storage": "pantry", "price": 11.99,
+                                           "purchaseDate": "2026-10-31"})).stdout.strip()
+    line = con.execute("SELECT id FROM purchases WHERE receiptId = ?", (out["receiptId"],)).fetchone()[0]
+    ledger.link_line(con, line, iid)
+    assert con.execute("SELECT COUNT(*) FROM purchases WHERE supersededBy IS NULL").fetchone()[0] == 2
+
+
 TJ = "Trader Joe's #0512, 2200 West Oak Suite 117, Springfield, IL 62704"
 TJ_LINES = [{"raw": "LEMON EACH", "name": "Lemons", "price": 0.49}]
 

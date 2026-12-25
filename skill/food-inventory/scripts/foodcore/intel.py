@@ -21,7 +21,8 @@ from collections import defaultdict
 
 from .taxonomy import CATEGORIES, DEPARTMENTS, cat_label, classify, dept_of
 from .units import display_basis, fmt_amount, shelf
-from .ledger import product_key
+from .ledger import list_words, product_key
+from .text import tokens
 
 _DEPT_ORDER = {d: i for i, (d, _) in enumerate(DEPARTMENTS)}
 # Sold by weight: a package price says nothing unless the weight is known.
@@ -608,9 +609,17 @@ def estimate(con: sqlite3.Connection, names: list[str]) -> dict:
         pid = by_key.get(product_key(name))
         p = book.get(pid) if pid else None
         match = "exact" if p else None
+        kinds = []
         if not p and c["generic"] and by_generic.get(c["generic"]):
-            p = max(by_generic[c["generic"]], key=lambda x: x["last"]["date"])
-            match = "kind"
+            # a product of the same kind stands in only if it has every word of the line: "kefir" is
+            # Lifeway kefir and "Fairlife chocolate milk" is Fairlife chocolate 2% milk, but "Spanish
+            # rice" is not Nishiki rice
+            want = list_words(name)
+            kinds = [k for k in by_generic[c["generic"]]
+                     if want <= set(tokens(k["name"])) | set(tokens(k["brand"]))]
+            if kinds:
+                p = max(kinds, key=lambda x: x["last"]["date"])
+                match = "kind"
         if not p:
             lines.append({"name": name, "cat": c["cat"], "catLabel": cat_label(c["cat"]), "match": None})
             continue
@@ -624,7 +633,6 @@ def estimate(con: sqlite3.Connection, names: list[str]) -> dict:
             store_tot[(sid, v["store"])]["total"] += v["price"]
             store_tot[(sid, v["store"])]["lines"] += 1
         best = min(at.values(), key=lambda v: v["price"]) if at else None
-        kinds = by_generic.get(p["generic"] or "", []) if match == "kind" else []
         lo = min((k["last"]["price"] / (k["last"]["qty"] or 1) for k in kinds), default=None)
         hi = max((k["last"]["price"] / (k["last"]["qty"] or 1) for k in kinds), default=None)
         lines.append({"name": name, "cat": p["cat"], "catLabel": p["catLabel"], "match": match,

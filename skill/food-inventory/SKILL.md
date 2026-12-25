@@ -1,7 +1,7 @@
 ---
 name: food-inventory
 description: Log and query the household's food and bar inventory, receipts, prices and grocery spend (GrubTrack's food.db). Use for grocery, pantry, fridge or receipt photos; "what do we have", what's expiring, meal ideas; what X cost, where it's cheaper, whether it went up, and what we spent.
-version: 2.3.0
+version: 2.3.1
 license: MIT
 homepage: https://github.com/chungus-actual/grubtrack
 metadata:
@@ -219,7 +219,11 @@ cheaper" have real answers. GrubTrack's Prices and Spend pages show it.
    receipt's price (`corrected` lists any price it fixed).
 6. Receipt-only extras are **not added to the inventory**. They are recorded as ledger lines,
    which is the point: the spend and price history are real either way.
-7. Reply briefly: store, total, line count, whether it adds up, how many linked, any corrected.
+7. Reply briefly: store, total, line count, whether it adds up, how many linked, any corrected,
+   and `listDone` (shopping list items the receipt crossed off, if any).
+
+What was bought comes off the shopping list by itself (receipt lines and new pantry rows, every
+word of the list line plus the same kind): don't `shop-done` those by hand.
 
 Minimal file (two lines, no tax, so the lines alone come to the total):
 ```json

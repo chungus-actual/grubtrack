@@ -113,7 +113,8 @@ prosciutto; deli meat = lunch meat, cold cut, sandwich meat, deli slice, breast 
 [deli.meals | Prepared Meals | 3]
 prepared meal = prepared, ready meal, ready to eat; bowl = grain bowl, rice bowl, burrito bowl, poke bowl;
 sandwich = sub, hoagie, panini, uncrustable; wrap; burrito = breakfast burrito; meal kit = pizza meal kit;
-rotisserie chicken; sushi; entree; pizza; calzone; quesadilla; taco kit; teriyaki chicken = bbq teriyaki chicken
+rotisserie chicken; sushi; entree; pizza; calzone; quesadilla; taco kit; teriyaki chicken = bbq teriyaki chicken;
+kung pao chicken; orange chicken = mandarin orange chicken; lasagna = meat lasagna; enchiladas = chicken enchilada, cheese enchilada
 
 [deli.salads | Prepared Salads | 3]
 salad = beet salad, better beet salad, greek salad, caesar salad; potato salad; pasta salad; chicken salad; egg salad;
@@ -199,7 +200,7 @@ noodle = ramen noodle, udon, soba, rice noodle, egg noodle, lo mein, glass noodl
 
 [pantry.canned | Canned Goods | 2]
 canned chili = fire roasted green chili, fire roasted diced green chili, diced green chili;
-soup = french onion soup, campbell, campbells, chicken noodle soup, tomato soup, campbell soup; canned tomato = diced tomato,
+soup = lasagna soup, french onion soup, campbell, campbells, chicken noodle soup, tomato soup, campbell soup; canned tomato = diced tomato,
 crushed tomato, whole peeled tomato, tomato puree, canned tomatoes; canned tuna = tuna; canned salmon; sardine; anchovy;
 canned fruit = mandarin orange cup, fruit cup, pineapple chunk, packed in juice, pineapple slice packed in juice; canned meat = spam, canned chicken; chili = canned chili;
 coconut milk = coconut cream; canned corn; canned vegetable
@@ -236,7 +237,7 @@ cumin; paprika = smoked paprika; cinnamon; chili powder; garlic powder; onion po
 red pepper flake = crushed red pepper; bay leaf; dried oregano; nutmeg; msg; furikake; za atar = zaatar
 
 [pantry.baking | Baking | 1]
-flour = all purpose flour, bread flour, almond flour; sugar = brown sugar, powdered sugar, cane sugar; baking soda;
+flour = all purpose flour, bread flour, almond flour, almond meal, flaxseed meal, flax meal; cornmeal = corn meal; sugar = brown sugar, powdered sugar, cane sugar; baking soda;
 baking powder; yeast; vanilla = vanilla extract; cocoa = cocoa powder; baking chip = semisweet chip, semi sweet chip, chocolate baking chip;
 pancake mix = waffle mix, bisquick; cake mix = brownie mix, muffin mix; cornstarch; molasses; sprinkles
 
@@ -389,7 +390,7 @@ test
 
 [modifiers | | 0]
 chocolate chip; gluten free; organic; signature; signature select; lucerne; o organic; good and gather;
-kirkland; sprouts brand; 365; fresh; natural; original; unsweetened; sweetened; low fat; reduced fat; family size;
+kirkland; sprouts brand; 365; trader joe; trader joes; fresh; natural; original; unsweetened; sweetened; low fat; reduced fat; family size;
 value pack; usual; the usual; large; small; medium; jumbo; mini; style; select; classic; homestyle; blanco; reposado;
 anejo; joven; extra; premium; fresh cut
 """
@@ -548,10 +549,41 @@ _LEGACY_DEPT = {
 }
 _MEALS = ("deli.meals", "pantry.meals", "frozen.meals")
 
+# Words that make a name a ready-to-eat meal when nothing else used them ("dinner roll" and
+# "meal kit" are phrases of their own): "Chicken fajitas meal", "... w/ brown rice dinner".
+_MEAL_WORDS = {"meal", "dinner", "entree", "premade"}
+_MEAL_RUNS = (("pre", "made"), ("heat", "and", "eat"), ("ready", "to", "eat"))
+_MEAL_QUALS = ("prepared", "premade", "pre-made", "pre made", "ready to eat", "ready meal")
+# Generics too vague to tell one meal from another.
+_MEAL_BUCKETS = {"prepared meal", "entree"}
+_FILLER = {"w", "with", "and", "in", "a", "the", "of"}
+
 
 def _family(cat: str | None) -> str:
     """Meals are one family across deli, pantry and frozen: storage decides which."""
     return "meals" if cat in _MEALS else dept_of(cat)
+
+
+family = _family
+
+
+def _meal_words(name: str | None) -> bool:
+    """A meal word in the name that no phrase claimed."""
+    toks = tokens(name)
+    used = {j for n, i, *_ in _matches(toks) for j in range(i, i + n)}
+    free = [t if k not in used else None for k, t in enumerate(toks)]
+    if any(t in _MEAL_WORDS for t in free):
+        return True
+    return any(tuple(free[k:k + len(run)]) == run for run in _MEAL_RUNS for k in range(len(free)))
+
+
+def _dish(name: str | None, brand: str | None) -> str | None:
+    """A meal's own name as its generic, so kung pao chicken is not chicken fajitas or chicken."""
+    toks = tokens(name)
+    drop = {j for n, i, cat, *_ in _matches(toks) if cat is None for j in range(i, i + n)}  # modifiers
+    skip = set(tokens(brand)) | _MEAL_WORDS | _FILLER | {"pre", "made", "ready", "to", "eat", "heat"}
+    words = [t for k, t in enumerate(toks) if k not in drop and t not in skip]
+    return " ".join(words) or None
 
 
 def classify(name: str | None = None, brand: str | None = None, category: str | None = None,
@@ -562,7 +594,8 @@ def classify(name: str | None = None, brand: str | None = None, category: str | 
     sub = (subCategory or "").strip().lower()
     spirit = (spiritType or "").strip().lower()
     quals = parens(name)
-    prepared = any(q.startswith(("prepared", "premade", "pre-made")) for q in quals) or legacy in _READY
+    prepared = (any(m in q for q in quals for m in _MEAL_QUALS) or legacy in _READY
+                or _meal_words(name))
 
     # What the agent said outranks a name match only when it is specific.
     hint = None
@@ -626,4 +659,8 @@ def classify(name: str | None = None, brand: str | None = None, category: str | 
             cat = "frozen.vegetables"
         elif cat == "produce.fruit":
             cat = "frozen.fruit"
+    # a ready meal is its dish, not its main ingredient: the fajitas meal is no chicken breast
+    if cat in _MEALS and (not generic or generic in _MEAL_BUCKETS or not hit or hit[2] <= 1
+                          or hit[0].startswith(("meat.", "pantry.grains"))):
+        generic = _dish(name, brand) or generic
     return {"dept": dept_of(cat), "cat": cat, "generic": generic, "confidence": conf, "via": via}

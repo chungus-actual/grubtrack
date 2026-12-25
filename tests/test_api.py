@@ -291,3 +291,27 @@ def test_import_a_recipe_collection(client):
     assert again.json()["added"] == 0 and again.json()["duplicates"] == 2
     bad = client.post("/api/recipes/import", files={"file": ("notes.txt", b"just some notes", "text/plain")})
     assert bad.status_code == 400 and "Meal-Master" in bad.json()["detail"]
+
+
+def test_pantry_search_names_and_bought_before(client):
+    """The page's search sees an item's receipt wording (`aka`), and products bought but not in
+    the house come back as `bought` with where and when they were last bought."""
+    from app.db import connect, ledger
+    con = connect()
+    milk = client.post("/api/items", json={"name": "Oat milk", "storage": "fridge"}).json()
+    rep = ledger.import_receipt(con, {
+        "store": "Albertsons Store #12, 2200 W Oak Ave, Springfield, IL 62704", "date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=40)).isoformat(),
+        "total": 9.48, "tax": 0, "lines": [
+            {"raw": "OATLY OAT BEVERAGE", "name": "Oat milk", "price": 4.99},
+            {"raw": "SOFT & JUICY MANDARINS", "name": "Soft & juicy mandarins", "price": 4.49}]},
+        autolink=False)
+    rid = rep["receiptId"]
+    con.close()
+    line = next(l for l in client.get(f"/api/receipts/{rid}").json()["lines"] if l["raw"].startswith("OATLY"))
+    assert client.post(f"/api/receipts/{rid}/lines/{line['id']}/link", json={"itemId": milk["id"]}).json()["ok"]
+    p = client.get("/api/pantry").json()
+    oat = next(i for i in p["items"] if i["id"] == milk["id"])
+    assert "OATLY OAT BEVERAGE" in (oat["aka"] or "")
+    b = next(x for x in p["bought"] if x["name"] == "Soft & juicy mandarins")
+    assert b["last"]["price"] == 4.49 and b["last"]["store"] and b["times"] == 1 and "SOFT & JUICY MANDARINS" in b["aka"]
+    assert not any(x["name"] == "Oat milk" for x in p["bought"]), "in stock is not 'bought before'"

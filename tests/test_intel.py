@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from foodcore import intel
+from foodcore import intel, ledger
 
 
 def receipt(cli, tmp_path, store, date, lines, n=[0]):
@@ -92,6 +92,37 @@ def test_estimate_compares_like_for_like(cli, con, tmp_path):
     assert est["priced"] == 3 and est["count"] == 4
     cmp = {s["store"].split()[0]: s["total"] for s in est["compare"]["stores"]}
     assert est["compare"]["lines"] == 1 and cmp == {"Albertsons": 6.49, "Target": 4.79}
+
+
+def test_estimate_stands_in_only_a_product_with_every_word(cli, con, tmp_path):
+    receipt(cli, tmp_path, ALB, "2026-10-21", [
+        {"raw": "NISHIKI", "name": "Nishiki premium rice 5 lb", "price": 8.39},
+        {"raw": "LIFEWAY STRAWB", "name": "Lifeway strawberry kefir", "price": 4.79},
+        {"raw": "LIFEWAY PLAIN", "name": "Lifeway plain kefir", "price": 4.59}])
+    lines = {l["name"]: l for l in intel.estimate(con, ["Spanish rice", "rice", "strawberry kefir"])["lines"]}
+    assert lines["Spanish rice"]["match"] is None
+    assert lines["rice"]["product"] == "Nishiki premium rice 5 lb"
+    assert lines["strawberry kefir"]["product"] == "Lifeway strawberry kefir"
+
+
+def test_restock_ideas_skip_what_is_in_the_house_by_another_name(cli, con):
+    from app.routes.shopping import _suggestions
+    for n in ("Chicken breasts", "Trader Joe's kung pao chicken", "Yellow onions"):
+        cli("add", "--name", n, "--storage", "fridge")
+    for n in ("Chicken breast boneless skinless", "Chicken fajitas meal", "Onions", "Large yellow onions", "Asparagus"):
+        iid = cli("add", "--name", n, "--storage", "fridge").stdout.strip()
+        cli("delete", "--id", iid, "--notes", "eaten")
+    names = sorted(s["name"] for s in _suggestions(con, set()))
+    # chicken breast and onions are in the house; kung pao chicken is no fajitas meal
+    assert names == ["Asparagus", "Chicken fajitas meal"]
+
+
+def test_a_priced_row_deleted_at_once_is_not_spend(cli, con):
+    iid = cli("add", "--json", json.dumps({"name": "Colman's dry mustard", "storage": "pantry", "price": 7.24})).stdout.strip()
+    cli("delete", "--id", iid, "--notes", "duplicate")
+    ledger.sweep(con)
+    assert con.execute("SELECT supersededBy FROM purchases WHERE itemId = ?", (iid,)).fetchone()[0] == "correction"
+    assert intel.spend(con)["months"] == [] or intel.spend(con)["months"][-1]["total"] == 0
 
 
 def test_waste_ignores_corrections(cli, con):

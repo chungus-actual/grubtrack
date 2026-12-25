@@ -12,35 +12,70 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 from .. import ai, config
 from ..db import fdb, get_con, intel
-from foodcore.ledger import product_key
+from foodcore.ledger import list_words, product_key
+from foodcore.taxonomy import classify, family
+from foodcore.text import tokens
 
 router = APIRouter(prefix="/api")
 
 
+# departments where one of a kind stands in for another: any carrots are carrots. Elsewhere the
+# generic is too broad (one burrito is not another), so the same kind counts only when one name
+# holds the other ("Chicken breasts" and "Chicken breast boneless skinless"). Ready meals are
+# their own family ("meals"), never a stand-in for their main ingredient or for each other.
+_KIND_DEPTS = {"produce", "dairy", "pantry", "bakery"}
+
+
+def _same_thing(a: tuple, b: tuple) -> bool:
+    (ga, fa, wa), (gb, fb, wb) = a, b
+    if not ga or ga != gb or fa != fb:
+        return False
+    return fa in _KIND_DEPTS or wa <= wb or wb <= wa
+
+
+def _thing(name: str | None, brand: str | None = None, cat: str | None = None,
+           generic: str | None = None) -> tuple:
+    """(generic, family, words). A pantry row passes the taxonomy the sweep stored for it, which
+    knew its storage and the agent's hints; a bare name is classified as written."""
+    if not cat:
+        c = classify(name, brand)
+        cat, generic = c["cat"], c["generic"]
+    return generic, family(cat), list_words(name) - set(tokens(brand))
+
+
 def _suggestions(con, open_names: set[str]) -> list[dict]:
     """Restock ideas: things on a buying rhythm that are due, and things recently eaten that
-    aren't back in the house."""
-    in_stock = {r[0] for r in con.execute("SELECT productId FROM items WHERE deletedAt IS NULL AND productId IS NOT NULL")}
-    stock_names = {product_key(r[0]) for r in con.execute("SELECT name FROM items WHERE deletedAt IS NULL")}
+    aren't back in the house. One idea per kind of thing, and none for a kind already in the
+    house or on the list."""
+    stock = con.execute("SELECT i.productId, i.name, i.brand, i.cat, p.generic FROM items i"
+                        " LEFT JOIN products p ON p.id = i.productId WHERE i.deletedAt IS NULL").fetchall()
+    in_stock = {r[0] for r in stock if r[0]}
+    stock_names = {product_key(r[1]) for r in stock}
+    have = [_thing(r[1], r[2], r[3], r[4] if r[4] else classify(r[1], r[2])["generic"]) for r in stock]
+    have += [_thing(n) for n in open_names]
     taken = {product_key(n) for n in open_names}
     out, seen = [], set()
+
+    def fresh(name):
+        k, t = product_key(name), _thing(name)
+        if k in taken or k in seen or k in stock_names or any(_same_thing(t, h) for h in have):
+            return False
+        seen.add(k)
+        have.append(t)   # the next "Onions" after "Large yellow onions" is the same idea
+        return True
+
     for c in intel.cadence(con):
-        if c["status"] in ("due", "overdue") and c["productId"] not in in_stock:
-            k = product_key(c["name"])
-            if k not in taken and k not in seen:
-                seen.add(k)
-                out.append({"name": c["name"], "why": f"bought every ~{round(c['every'])} days, last {c['last']}",
-                            "kind": "rhythm", "price": c["lastPrice"]})
+        if c["status"] in ("due", "overdue") and c["productId"] not in in_stock and fresh(c["name"]):
+            out.append({"name": c["name"], "why": f"bought every ~{round(c['every'])} days, last {c['last']}",
+                        "kind": "rhythm", "price": c["lastPrice"]})
     since = (dt.date.today() - dt.timedelta(days=60)).isoformat()
     rows = con.execute(
         "SELECT name, COUNT(*) n, MAX(deletedAt) last, MAX(price) price FROM items WHERE deletedAt IS NOT NULL"
         " AND substr(deletedAt,1,10) >= ? AND lower(coalesce(notes,'')) LIKE '%eaten%' AND name IS NOT NULL"
         " GROUP BY lower(name) ORDER BY n DESC, last DESC LIMIT 40", (since,)).fetchall()
     for r in rows:
-        k = product_key(r["name"])
-        if k in taken or k in seen or k in stock_names:
+        if not fresh(r["name"]):
             continue
-        seen.add(k)
         out.append({"name": r["name"], "why": f"eaten {r['n']}× lately, none in stock", "kind": "eaten",
                     "price": r["price"]})
     return out[:16]

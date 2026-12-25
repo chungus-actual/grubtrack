@@ -122,3 +122,28 @@ def test_unknown_is_low_confidence_not_a_guess():
 def test_misfiles_found_in_a_real_pantry(name, storage, cat, generic):
     placed = classify(name, storage=storage)
     assert (placed["cat"], placed["generic"]) == (cat, generic)
+
+
+@pytest.mark.parametrize("name,kw,cat,generic", [
+    # a ready meal is its dish, not its main ingredient, with or without the agent's hints
+    ("Chicken fajitas meal (Sprouts pre-made)", {}, "deli.meals", "chicken fajita"),
+    ("Chicken fajitas meal", {}, "deli.meals", "chicken fajita"),
+    ("Trader Joe's kung pao chicken", {}, "deli.meals", "kung pao chicken"),
+    ("Trader Joe's kung pao chicken", dict(category="ready meal", subCategory="frozen entree", storage="freezer"),
+     "frozen.meals", "kung pao chicken"),
+    ("Roasted rosemary boneless chicken breast w/ brown rice dinner", dict(category="prepared", storage="fridge"),
+     "deli.meals", "roasted rosemary boneless chicken breast brown rice"),
+    ("Heat and eat chicken tikka", {}, "deli.meals", "chicken tikka"),
+    ("Family style meat lasagna", dict(storage="freezer"), "frozen.meals", "lasagna"),
+    # meal words that belong to something else
+    ("Dinner rolls", {}, "bakery.bread", "roll"),
+    ("Almond meal", {}, "pantry.baking", "flour"),
+    ("Kraft dinner", {}, "pantry.meals", "mac and cheese"),
+    ("Pepperoni pizza meal kit", {}, "deli.meals", "meal kit"),
+    ("Lasagna noodles", {}, "pantry.pasta", "lasagna noodle"),
+    ("Lasagna soup", {}, "pantry.canned", "soup"),
+    ("Chicken breasts", {}, "meat.poultry", "chicken breast"),
+])
+def test_ready_meals_class_as_meals(name, kw, cat, generic):
+    placed = classify(name, **kw)
+    assert (placed["cat"], placed["generic"]) == (cat, generic)
